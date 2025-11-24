@@ -611,28 +611,81 @@ if __name__ == '__main__':
     else:
         use_unzipped = True
         # Check if already unzipped (look for image files in unzipped directory)
-        existing_images = glob.glob(os.path.join(UNZIPPED_DIR, "**", "*.jpg"), recursive=True)
-        existing_images += glob.glob(os.path.join(UNZIPPED_DIR, "**", "*.png"), recursive=True)
-        existing_images += glob.glob(os.path.join(UNZIPPED_DIR, "**", "*.jpeg"), recursive=True)
+        # Use same method as ImageFolderDataset to ensure consistent counting
+        unzipped_path = Path(UNZIPPED_DIR)
+        image_extensions = ['*.jpg', '*.jpeg', '*.png', '*.JPG', '*.JPEG', '*.PNG']
+        existing_images = []
+        for ext in image_extensions:
+            existing_images.extend(unzipped_path.rglob(ext))
+        
+        # Remove duplicates (in case of case-insensitive filesystem)
+        existing_images = list(set(existing_images))
+        
+        # Filter to only include files that actually exist
+        existing_images = [p for p in existing_images if p.exists() and p.is_file()]
         
         if existing_images:
             print(f"✓ Found {len(existing_images):,} existing unzipped images in {UNZIPPED_DIR}")
             print("  Skipping unzip (files already extracted)")
+            
+            # Diagnostic: Check directory structure
+            print(f"\n  Diagnostic info:")
+            print(f"    Checking directory structure in {UNZIPPED_DIR}...")
+            unzipped_path = Path(UNZIPPED_DIR)
+            if unzipped_path.exists():
+                # Count subdirectories
+                subdirs = [d for d in unzipped_path.iterdir() if d.is_dir()]
+                print(f"    Found {len(subdirs)} subdirectories")
+                if subdirs:
+                    print(f"    First few subdirectories: {[d.name for d in subdirs[:5]]}")
+                    # Check images in first subdirectory
+                    if len(subdirs) > 0:
+                        first_subdir_images = list(subdirs[0].rglob('*.jpg')) + list(subdirs[0].rglob('*.png'))
+                        print(f"    Images in first subdirectory: {len(first_subdir_images)}")
+                
+                # Check for images at root level
+                root_images = list(unzipped_path.glob('*.jpg')) + list(unzipped_path.glob('*.png'))
+                print(f"    Images at root level: {len(root_images)}")
+                
+                # Check total ZIP files
+                print(f"    Total ZIP files available: {len(zip_files)}")
+                if len(existing_images) < 400000:  # Warn if less than expected
+                    print(f"\n  ⚠️  WARNING: Found only {len(existing_images):,} images, expected ~500k")
+                    print(f"    This might indicate:")
+                    print(f"    - Not all ZIP files were extracted")
+                    print(f"    - Images are in a different location")
+                    print(f"    - Some ZIP files failed to extract")
+                    print(f"    Consider re-running the unzip step or checking the directory structure manually.")
         else:
             print(f"Unzipping {len(zip_files)} ZIP files to {UNZIPPED_DIR}...")
             print("  This will take approximately 1 hour, but only needs to be done once!")
             
+            extracted_count = 0
+            failed_count = 0
             for i, zip_path in enumerate(zip_files, 1):
                 zip_name = os.path.basename(zip_path)
                 print(f"  [{i}/{len(zip_files)}] Unzipping {zip_name}...")
                 try:
                     with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                        # Count files in ZIP before extracting
+                        file_count = len(zip_ref.namelist())
                         zip_ref.extractall(UNZIPPED_DIR)
-                    print(f"    ✓ {zip_name} extracted")
+                        print(f"    ✓ {zip_name} extracted ({file_count:,} files)")
+                        extracted_count += 1
                 except Exception as e:
                     print(f"    ⚠️  Error unzipping {zip_name}: {e}")
+                    failed_count += 1
             
-            print("✓ Unzip complete!")
+            print(f"✓ Unzip complete! ({extracted_count} succeeded, {failed_count} failed)")
+            
+            # Verify extraction
+            if extracted_count > 0:
+                verify_images = []
+                verify_path = Path(UNZIPPED_DIR)
+                for ext in image_extensions:
+                    verify_images.extend(verify_path.rglob(ext))
+                verify_images = list(set(verify_images))
+                print(f"  Verified: Found {len(verify_images):,} images after extraction")
         
         # ======================================================================
         # CREATE CUSTOM DATASET LOADER FOR UNZIPPED IMAGES
@@ -657,6 +710,12 @@ if __name__ == '__main__':
                 self.image_paths = []
                 for ext in image_extensions:
                     self.image_paths.extend(self.image_dir.rglob(ext))
+                
+                # Remove duplicates (in case of case-insensitive filesystem or duplicate files)
+                self.image_paths = list(set(self.image_paths))
+                
+                # Filter to only include files that actually exist
+                self.image_paths = [p for p in self.image_paths if p.exists() and p.is_file()]
                 
                 # Sort for reproducibility
                 self.image_paths = sorted(self.image_paths)
@@ -684,6 +743,7 @@ if __name__ == '__main__':
         if DATASET_SUBSET_SIZE is not None and len(pretrain_dataset) > DATASET_SUBSET_SIZE:
             print(f"⚠️  Using SUBSET of {DATASET_SUBSET_SIZE:,} images for faster iteration")
             # Create a subset by selecting first N images
+            # Note: We use indices into the sorted list, which should work correctly
             class SubsetDataset(torch.utils.data.Dataset):
                 def __init__(self, dataset, indices):
                     self.dataset = dataset
@@ -691,7 +751,9 @@ if __name__ == '__main__':
                 def __len__(self):
                     return len(self.indices)
                 def __getitem__(self, idx):
-                    return self.dataset[self.indices[idx]]
+                    # Use the actual index from the original dataset
+                    actual_idx = self.indices[idx]
+                    return self.dataset[actual_idx]
             
             subset_indices = list(range(min(DATASET_SUBSET_SIZE, len(pretrain_dataset))))
             pretrain_dataset = SubsetDataset(pretrain_dataset, subset_indices)
